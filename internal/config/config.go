@@ -252,6 +252,10 @@ type Config struct {
 	// map aliases to actual model IDs
 	aliases map[string]string
 
+	// peerModels indexes literal and discovered peer models. It is shared by
+	// copies of this Config so catalog updates reach every holder.
+	peerModels *peerModels
+
 	// automatic port assignments
 	StartPort int `yaml:"startPort"`
 
@@ -264,8 +268,13 @@ type Config struct {
 	// present aliases to /v1/models OpenAI API listing
 	IncludeAliasesInList bool `yaml:"includeAliasesInList"`
 
-	// support API keys, see issue #433, #50, #251
+	// support API keys, see issue #433, #50, #251. Read the effective auth
+	// chain with EffectiveAuth rather than this field.
 	RequiredAPIKeys []string `yaml:"apiKeys"`
+
+	// Auth is the ordered chain of auth hooks; nil when not configured. It
+	// cannot be combined with RequiredAPIKeys. See EffectiveAuth.
+	Auth []AuthHook `yaml:"auth"`
 
 	// support remote peers, see issue #433, #296
 	Peers PeerDictionaryConfig `yaml:"peers"`
@@ -358,6 +367,9 @@ func (c *Config) ResolveBaseModel(search string) (string, bool) {
 		return realName, true
 	}
 	if _, _, found := c.ResolvePeerModel(search); found {
+		return search, true
+	}
+	if _, _, found := c.DiscoveryPeerFor(search); found {
 		return search, true
 	}
 	return "", false

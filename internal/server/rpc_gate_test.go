@@ -21,7 +21,8 @@ func TestServer_ListModelsHidesUnhealthyRPC(t *testing.T) {
 	}}
 
 	w := httptest.NewRecorder()
-	s.handleListModels(w, httptest.NewRequest("GET", "/v1/models", nil))
+	// Through ServeHTTP so the auth chain grants the models, as upstream tests do.
+	s.ServeHTTP(w, httptest.NewRequest("GET", "/v1/models", nil))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)

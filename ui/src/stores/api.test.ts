@@ -21,6 +21,7 @@ import {
   resumeInference,
   selectorModels,
   setActiveProfile,
+  pendingProfileSwitch,
   tailcatStatus,
   uiConfig,
   helpAgentEnabled,
@@ -41,7 +42,7 @@ describe("tailcat api", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => status }));
 
     await expect(fetchTailcatStatus()).resolves.toEqual(status);
-    expect(fetch).toHaveBeenCalledWith("/api/tailcat");
+    expect(fetch).toHaveBeenCalledWith("/api/tailcat", undefined);
     expect(get(tailcatStatus)).toEqual(status);
   });
 
@@ -51,7 +52,8 @@ describe("tailcat api", () => {
 
     await getActivity({ srcPrefix: "tc:", page: 2, limit: 10, sort: "src", order: "asc" });
     expect(fetch).toHaveBeenCalledWith(
-      "/api/metrics/activity?page=2&limit=10&sort=src&order=asc&src_prefix=tc%3A"
+      "/api/metrics/activity?page=2&limit=10&sort=src&order=asc&src_prefix=tc%3A",
+      undefined,
     );
   });
 });
@@ -71,7 +73,7 @@ describe("hardware api", () => {
     };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => snapshot }));
     await expect(getHardware()).resolves.toEqual(snapshot);
-    expect(fetch).toHaveBeenCalledWith("/api/hardware");
+    expect(fetch).toHaveBeenCalledWith("/api/hardware", undefined);
   });
 
   it("rejects unavailable hardware", async () => {
@@ -281,6 +283,28 @@ describe("api store event handling", () => {
     }));
   });
 
+  it("rejects a profile switch while another is in flight", async () => {
+    let finish!: (value: unknown) => void;
+    const mockFetch = vi.fn().mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    vi.stubGlobal("fetch", mockFetch);
+
+    const first = setActiveProfile("coding");
+    expect(get(pendingProfileSwitch)).toBe("coding");
+    await expect(setActiveProfile(null)).rejects.toThrow("already in progress");
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    finish({ ok: true, json: async () => ({ active: "coding" }) });
+    await first;
+    expect(get(pendingProfileSwitch)).toBeUndefined();
+  });
+
+  it("clears the pending profile switch when it fails", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500 }));
+
+    await expect(setActiveProfile("coding")).rejects.toThrow("Failed to switch profile: 500");
+    expect(get(pendingProfileSwitch)).toBeUndefined();
+  });
+
   it("loads Playground models and virtual model types from v1/models", async () => {
     const mockFetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -313,6 +337,17 @@ describe("api store event handling", () => {
             },
           },
           {
+            id: "fitter",
+            meta: {
+              llamaswap: {
+                type: "selector",
+                strategy: "fit",
+                targets: ["real"],
+                no_evict: true,
+              },
+            },
+          },
+          {
             id: "public",
             meta: { llamaswap: { type: "profile" } },
           },
@@ -323,7 +358,7 @@ describe("api store event handling", () => {
 
     await fetchPlaygroundModels();
 
-    expect(mockFetch).toHaveBeenCalledWith("/v1/models");
+    expect(mockFetch).toHaveBeenCalledWith("/v1/models", undefined);
     expect(get(playgroundModels).map((model) => model.id)).not.toContain("variant");
     expect(get(playgroundModels).find((model) => model.id === "real")).toMatchObject({
       aliases: ["variant", "alternate"],
@@ -339,8 +374,13 @@ describe("api store event handling", () => {
       peerID: "remote",
       playgroundType: "peer",
     });
-    expect(get(selectorModels).map((model) => model.id)).toEqual(["pool"]);
+    expect(get(selectorModels).map((model) => model.id)).toEqual(["fitter", "pool"]);
     expect(get(selectorModels)[0]).toMatchObject({
+      strategy: "fit",
+      targets: ["real"],
+      noEvict: true,
+    });
+    expect(get(selectorModels)[1]).toMatchObject({
       strategy: "spillover",
       targets: ["real", "remote/remote-model"],
       spillover: 4,

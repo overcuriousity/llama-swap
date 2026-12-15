@@ -3,18 +3,20 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
-	"github.com/mostlygeek/llama-swap/internal/perf"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/store"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
@@ -181,9 +183,17 @@ func (s *Server) modelStatus() []apiModel {
 		})
 	}
 
-	for peerID, peer := range s.cfg.Peers {
-		for _, modelID := range peer.Models {
-			models = append(models, apiModel{Id: config.PeerModelFQN(peerID, modelID), PeerID: peerID})
+	for peerID := range s.cfg.Peers {
+		for _, modelID := range s.cfg.PeerModelIDs(peerID) {
+			m := apiModel{Id: config.PeerModelFQN(peerID, modelID), PeerID: peerID}
+			if record, ok := s.cfg.PeerModelRecord(peerID, modelID); ok {
+				m.Name, _ = record["name"].(string)
+				m.Description, _ = record["description"].(string)
+				if n, ok := record["context_length"].(float64); ok {
+					m.ContextLength = int(n)
+				}
+			}
+			models = append(models, m)
 		}
 	}
 
@@ -244,6 +254,65 @@ func (s *Server) handleAPIActivityStats(w http.ResponseWriter, r *http.Request) 
 	json.NewEncoder(w).Encode(stats)
 }
 
+func activityGraphWindow(r *http.Request) (store.ActivityFilter, time.Duration, error) {
+	var span, bucket time.Duration
+	switch r.URL.Query().Get("window") {
+	case "1h":
+		span, bucket = time.Hour, 5*time.Minute
+	case "12h":
+		span, bucket = 12*time.Hour, 30*time.Minute
+	case "24h":
+		span, bucket = 24*time.Hour, time.Hour
+	case "", "7d":
+		span, bucket = 7*24*time.Hour, 3*time.Hour
+	case "30d":
+		span, bucket = 30*24*time.Hour, 24*time.Hour
+	default:
+		return store.ActivityFilter{}, 0, fmt.Errorf("window must be 1h, 12h, 24h, 7d, or 30d")
+	}
+
+	zone := time.UTC
+	if name := r.URL.Query().Get("timezone"); name != "" {
+		var err error
+		zone, err = time.LoadLocation(name)
+		if err != nil || name == "Local" {
+			return store.ActivityFilter{}, 0, fmt.Errorf("invalid timezone")
+		}
+	}
+	end := time.Now().Truncate(time.Second)
+	return store.ActivityFilter{Start: end.Add(-span), End: end, BucketZone: zone, ModelScope: r.URL.Query()["model"]}, bucket, nil
+}
+
+func (s *Server) handleAPIActivityOverview(w http.ResponseWriter, r *http.Request) {
+	filter, bucket, err := activityGraphWindow(r)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	overview, err := s.store.Activity().Overview(r.Context(), filter, bucket)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "failed to get activity overview")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(overview)
+}
+
+func (s *Server) handleAPIActivityDiagnostics(w http.ResponseWriter, r *http.Request) {
+	filter, bucket, err := activityGraphWindow(r)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	diagnostics, err := s.store.Activity().Diagnostics(r.Context(), filter, bucket)
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "failed to get activity diagnostics")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(diagnostics)
+}
+
 func parseActivityLimit(raw string) (int, error) {
 	limit, err := strconv.Atoi(raw)
 	if err != nil {
@@ -292,6 +361,7 @@ func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 		Page:  1,
 	}
 	query.SrcPrefix = r.URL.Query().Get("src_prefix")
+	query.ModelScope = r.URL.Query()["model_scope"]
 
 	// model repeats to filter on several models at once (?model=a&model=b).
 	// A single ?model=x stays a plain exact match.
@@ -362,49 +432,6 @@ func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 	return query, nil
 }
 
-// handleAPIPerformance serves the buffered system/GPU stats, optionally
-// filtered to samples after the ?after=<RFC3339> timestamp.
-func (s *Server) handleAPIPerformance(w http.ResponseWriter, r *http.Request) {
-	if s.perf == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		json.NewEncoder(w).Encode(map[string]bool{"enabled": false})
-		return
-	}
-
-	sysStats, gpuStats := s.perf.Current()
-
-	if afterStr := r.URL.Query().Get("after"); afterStr != "" {
-		after, err := time.Parse(time.RFC3339, afterStr)
-		if err != nil {
-			swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid 'after' timestamp, use RFC3339 format")
-			return
-		}
-		filteredSys := make([]perf.SysStat, 0, len(sysStats))
-		for _, st := range sysStats {
-			if st.Timestamp.After(after) {
-				filteredSys = append(filteredSys, st)
-			}
-		}
-		sysStats = filteredSys
-
-		filteredGpu := make([]perf.GpuStat, 0, len(gpuStats))
-		for _, g := range gpuStats {
-			if g.Timestamp.After(after) {
-				filteredGpu = append(filteredGpu, g)
-			}
-		}
-		gpuStats = filteredGpu
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"enabled":   true,
-		"sys_stats": sysStats,
-		"gpu_stats": gpuStats,
-	})
-}
-
 // handleAPIVersion serves the build metadata.
 func (s *Server) handleAPIVersion(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -451,8 +478,8 @@ func (s *Server) tailcatExposedModelIDs() []string {
 	for selectorID := range s.cfg.Selectors {
 		candidates[selectorID] = struct{}{}
 	}
-	for peerID, peer := range s.cfg.Peers {
-		for _, modelID := range peer.Models {
+	for peerID := range s.cfg.Peers {
+		for _, modelID := range s.cfg.PeerModelIDs(peerID) {
 			candidates[config.PeerModelFQN(peerID, modelID)] = struct{}{}
 			if resolvedPeer, resolvedModel, found := s.cfg.ResolvePeerModel(modelID); found &&
 				resolvedPeer == peerID && resolvedModel == modelID {
@@ -512,6 +539,28 @@ func (s *Server) handleAPICapture(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(jsonBytes)
+}
+
+// handleAPIDeleteCapture deletes a capture by ID. It is idempotent: deleting
+// a capture that was already pruned or deleted still returns 204.
+func (s *Server) handleAPIDeleteCapture(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !store.ValidCaptureID(id) {
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "invalid capture ID")
+		return
+	}
+
+	enabled, err := s.metrics.deleteCaptureByID(id)
+	if err != nil {
+		s.logs.ProxyLogs.Warnf("failed to delete capture %s: %v", id, err)
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "failed to delete capture")
+		return
+	}
+	if !enabled {
+		swaputil.SendResponse(w, r, http.StatusNotFound, "captures are disabled")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleAPICancelInflight cancels an active model-dispatched request by its
@@ -677,6 +726,7 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 			event.On(func(e swaputil.ProcessLoadingEvent) { sendModels() }),
 			event.On(func(e swaputil.ModelCapabilitiesChangedEvent) { sendModels() }),
 			event.On(func(e swaputil.ConfigFileChangedEvent) { sendModels() }),
+			event.On(func(e swaputil.PeerCatalogChangedEvent) { sendModels() }),
 			event.On(func(e swaputil.ProfileChangedEvent) {
 				sendProfile()
 				sendModels()
@@ -748,4 +798,61 @@ func cancelAll(cancels []context.CancelFunc) {
 	for i := len(cancels) - 1; i >= 0; i-- {
 		cancels[i]()
 	}
+}
+
+// apiPeer is a configured peer as reported by /api/peers.
+type apiPeer struct {
+	ID      string                    `json:"id"`
+	Models  int                       `json:"models"`
+	Catalog *router.PeerCatalogStatus `json:"catalog,omitempty"`
+}
+
+// peerStatus returns each configured peer, how many models it provides and,
+// for peers with a catalog, the state of model discovery, sorted by ID.
+func (s *Server) peerStatus() []apiPeer {
+	statuses := make(map[string]router.PeerCatalogStatus)
+	for _, status := range s.peer.CatalogStatus() {
+		statuses[status.PeerID] = status
+	}
+
+	peers := make([]apiPeer, 0, len(s.cfg.Peers))
+	for peerID := range s.cfg.Peers {
+		p := apiPeer{ID: peerID, Models: len(s.cfg.PeerModelIDs(peerID))}
+		if status, ok := statuses[peerID]; ok {
+			p.Catalog = &status
+		}
+		peers = append(peers, p)
+	}
+	sort.Slice(peers, func(i, j int) bool { return peers[i].ID < peers[j].ID })
+	return peers
+}
+
+// handleAPIPeers reports each configured peer, how many models it provides
+// and, for peers with a catalog, the state of model discovery.
+func (s *Server) handleAPIPeers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.peerStatus())
+}
+
+// handleAPIRefreshPeer fetches a peer's model catalog now and responds with
+// the peer's updated status. Peers without model discovery are a no-op. A
+// failed fetch keeps the last model list and responds 502 with the error.
+func (s *Server) handleAPIRefreshPeer(w http.ResponseWriter, r *http.Request) {
+	peerID := r.PathValue("peer")
+	if _, err := s.peer.RefreshCatalog(r.Context(), peerID); err != nil {
+		if errors.Is(err, router.ErrPeerNotFound) {
+			swaputil.SendResponse(w, r, http.StatusNotFound, "peer not found: "+peerID)
+			return
+		}
+		swaputil.SendResponse(w, r, http.StatusBadGateway, "refreshing peer "+peerID+": "+err.Error())
+		return
+	}
+	for _, p := range s.peerStatus() {
+		if p.ID == peerID {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(p)
+			return
+		}
+	}
+	swaputil.SendResponse(w, r, http.StatusNotFound, "peer not found: "+peerID)
 }

@@ -1,8 +1,10 @@
-import { writable, derived } from "svelte/store";
+import { writable, derived, get } from "svelte/store";
 import type {
   Model,
   ActivityPage,
-  ActivityStatsData,
+  ActivityDiagnostics,
+  ActivityOverview,
+  ActivityWindow,
   VersionInfo,
   APIEventEnvelope,
   ReqRespCapture,
@@ -15,9 +17,11 @@ import type {
   PlaygroundModelType,
   HardwareSnapshot,
   TailcatStatus,
+  PeerStatus,
 } from "../lib/types";
 import { appendActivityFilters, type ActivityFilters } from "../lib/activityFilters";
-import { apiUrl } from "../lib/apiPath";
+import { connectServerEvents } from "../lib/serverEvents";
+import { apiFetch } from "../lib/uiAuth";
 import { connectionState } from "./theme";
 
 // Stores
@@ -25,6 +29,12 @@ export const models = writable<Model[]>([]);
 export const playgroundModels = writable<Model[]>([]);
 export const profiles = writable<Profile[]>([]);
 export const activeProfile = writable<string | null>(null);
+/**
+ * Profile the UI is switching to (null when clearing it), or undefined when
+ * no switch is in flight. Every profile control disables while it is set, so
+ * two switches never race and the earlier one lands last.
+ */
+export const pendingProfileSwitch = writable<string | null | undefined>(undefined);
 /** True while inference is paused: the server rejects requests for local models. */
 export const inferencePaused = writable<boolean>(false);
 
@@ -57,7 +67,7 @@ export const versionInfo = writable<VersionInfo>({
   version: "unknown",
 });
 
-let apiEventSource: EventSource | null = null;
+let closeAPIEvents: (() => void) | undefined;
 let profileRevision = 0;
 // Bumped by every pause/resume request and pauseChanged event, so an HTTP
 // response that arrives after newer state cannot overwrite it.
@@ -67,15 +77,17 @@ let playgroundModelsFetch: Promise<Model[]> | null = null;
 let playgroundModelsRefreshQueued = false;
 
 export function enableAPIEvents(enabled: boolean): void {
+  closeAPIEvents?.();
+  closeAPIEvents = undefined;
   if (!enabled) {
-    apiEventSource?.close();
-    apiEventSource = null;
+    connectionState.set("disconnected");
     activityRevision.set(0);
     inFlightRequests.set(0);
     inflightRequestEntries.set([]);
     uiConfig.set(defaultUIConfig());
     playgroundModelsRequest++;
     playgroundModelsRefreshQueued = false;
+    playgroundModelsFetch = null;
     playgroundModels.set([]);
     profiles.set([]);
     activeProfile.set(null);
@@ -85,54 +97,32 @@ export function enableAPIEvents(enabled: boolean): void {
     return;
   }
 
-  let retryCount = 0;
-  const initialDelay = 1000; // 1 second
-
-  const connect = () => {
-    apiEventSource?.close();
-    apiEventSource = new EventSource(apiUrl("/api/events"));
-
-    connectionState.set("connecting");
-
-    apiEventSource.onopen = () => {
-      // Clear everything on connect to keep things in sync
-      activityRevision.update((n) => n + 1);
-      inFlightRequests.set(0);
-      inflightRequestEntries.set([]);
-      uiConfig.set(defaultUIConfig());
-      models.set([]);
-      playgroundModelsRequest++;
-      playgroundModelsRefreshQueued = false;
-      playgroundModels.set([]);
-      profiles.set([]);
-      activeProfile.set(null);
-      profileRevision++;
-      pauseRevision++;
-      inferencePaused.set(false);
-      retryCount = 0;
-      connectionState.set("connected");
-      void fetchProfiles().catch((error) => console.error(error));
-      void fetchTailcatStatus().catch((error) => console.error(error));
-    };
-
-    apiEventSource.onmessage = (e: MessageEvent) => {
-      try {
-        handleAPIEventMessage(e.data);
-      } catch (err) {
-        console.error(e.data, err);
-      }
-    };
-
-    apiEventSource.onerror = () => {
-      apiEventSource?.close();
-      retryCount++;
-      const delay = Math.min(initialDelay * Math.pow(2, retryCount - 1), 5000);
-      connectionState.set("disconnected");
-      setTimeout(connect, delay);
-    };
-  };
-
-  connect();
+  connectionState.set("connecting");
+  closeAPIEvents = connectServerEvents("/api/events", () => {
+    // Clear everything on connect to keep things in sync
+    activityRevision.update((n) => n + 1);
+    inFlightRequests.set(0);
+    inflightRequestEntries.set([]);
+    uiConfig.set(defaultUIConfig());
+    models.set([]);
+    playgroundModelsRequest++;
+    playgroundModelsRefreshQueued = false;
+    playgroundModels.set([]);
+    profiles.set([]);
+    activeProfile.set(null);
+    profileRevision++;
+    pauseRevision++;
+    inferencePaused.set(false);
+    connectionState.set("connected");
+    void fetchProfiles().catch((error) => console.error(error));
+    void fetchTailcatStatus().catch((error) => console.error(error));
+  }, (data) => {
+    try {
+      handleAPIEventMessage(data);
+    } catch (err) {
+      console.error(data, err);
+    }
+  }, () => connectionState.set("disconnected"));
 }
 
 export function handleAPIEventMessage(data: string): void {
@@ -214,7 +204,7 @@ export function handleAPIEventMessage(data: string): void {
 
 export async function fetchProfiles(): Promise<ProfileState> {
   const revision = profileRevision;
-  const response = await fetch(apiUrl("/api/profiles"));
+  const response = await apiFetch("/api/profiles");
   if (!response.ok) {
     throw new Error(`Failed to list profiles: ${response.status}`);
   }
@@ -225,24 +215,32 @@ export async function fetchProfiles(): Promise<ProfileState> {
 }
 
 export async function setActiveProfile(name: string | null): Promise<void> {
-  const revision = profileRevision;
-  const response = await fetch(apiUrl("/api/profiles/active"), {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name }),
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to switch profile: ${response.status}`);
+  if (get(pendingProfileSwitch) !== undefined) {
+    throw new Error("A profile switch is already in progress");
   }
-  const state = await response.json() as Pick<ProfileState, "active">;
-  if (profileRevision === revision) activeProfile.set(state.active);
+  pendingProfileSwitch.set(name);
+  try {
+    const revision = profileRevision;
+    const response = await apiFetch("/api/profiles/active", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to switch profile: ${response.status}`);
+    }
+    const state = await response.json() as Pick<ProfileState, "active">;
+    if (profileRevision === revision) activeProfile.set(state.active);
+  } finally {
+    pendingProfileSwitch.set(undefined);
+  }
 }
 
 // Fetch version info when connected
 connectionState.subscribe(async (status) => {
   if (status === "connected") {
     try {
-      const response = await fetch(apiUrl("/api/version"));
+      const response = await apiFetch("/api/version");
       if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`);
       }
@@ -273,13 +271,14 @@ interface ModelListRecord {
       strategy?: string;
       targets?: string[];
       spillover?: number;
+      no_evict?: boolean;
     };
   };
 }
 
 async function loadPlaygroundModels(request: number): Promise<Model[]> {
   try {
-    const response = await fetch(apiUrl("/v1/models"));
+    const response = await apiFetch("/v1/models");
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);
     }
@@ -323,6 +322,7 @@ async function loadPlaygroundModels(request: number): Promise<Model[]> {
           strategy: metadata?.strategy,
           targets: metadata?.targets ?? [],
           spillover: metadata?.spillover,
+          noEvict: metadata?.no_evict,
         };
       });
     newModels.sort((a, b) => {
@@ -357,6 +357,7 @@ export function fetchPlaygroundModels(): Promise<Model[]> {
 
 export async function getActivity(params: {
   model?: string;
+  modelScope?: string[];
   page?: number;
   limit?: number;
   sort?: string;
@@ -365,19 +366,17 @@ export async function getActivity(params: {
   srcPrefix?: string;
 } = {}): Promise<ActivityPage> {
   const query = new URLSearchParams();
-  if (params.model) query.set("model", params.model);
+  if (params.model) query.append("model", params.model);
+  for (const model of params.modelScope ?? []) query.append("model_scope", model);
   if (params.page) query.set("page", String(params.page));
   if (params.limit) query.set("limit", String(params.limit));
   if (params.sort) query.set("sort", params.sort);
   if (params.order) query.set("order", params.order);
   if (params.srcPrefix) query.set("src_prefix", params.srcPrefix);
-  // Drawer filters only ever add id bounds, so they never conflict with a
-  // model pinned above. The API also accepts repeated "model" params and
-  // start/end timestamps, which no UI control currently produces.
   if (params.filters) appendActivityFilters(query, params.filters);
   const url = query.size > 0 ? `/api/metrics/activity?${query}` : "/api/metrics/activity";
 
-  const response = await fetch(apiUrl(url));
+  const response = await apiFetch(url);
   if (!response.ok) {
     throw new Error(`Failed to fetch activity: ${response.status}`);
   }
@@ -385,7 +384,7 @@ export async function getActivity(params: {
 }
 
 export async function fetchTailcatStatus(): Promise<TailcatStatus> {
-  const response = await fetch(apiUrl("/api/tailcat"));
+  const response = await apiFetch("/api/tailcat");
   if (!response.ok) {
     throw new Error(`Failed to fetch Tailcat status: ${response.status}`);
   }
@@ -394,21 +393,57 @@ export async function fetchTailcatStatus(): Promise<TailcatStatus> {
   return status;
 }
 
-export async function getActivityStats(model?: string): Promise<ActivityStatsData> {
-  const query = new URLSearchParams();
-  if (model) query.set("model", model);
-  const url = query.size > 0 ? `/api/metrics/stats?${query}` : "/api/metrics/stats";
-
-  const response = await fetch(apiUrl(url));
+export async function fetchPeers(): Promise<PeerStatus[]> {
+  const response = await apiFetch("/api/peers");
   if (!response.ok) {
-    throw new Error(`Failed to fetch activity stats: ${response.status}`);
+    throw new Error(`Failed to fetch peers: ${response.status}`);
+  }
+  return await response.json() as PeerStatus[];
+}
+
+/**
+ * Fetches a peer's model catalog now. A no-op for peers without model rules.
+ * The model list updates through the events stream when it changes.
+ */
+export async function refreshPeer(peerID: string): Promise<PeerStatus> {
+  const response = await apiFetch(`/api/peers/${encodeURIComponent(peerID)}/refresh`, {
+    method: "POST",
+  });
+  if (!response.ok) {
+    // Errors come as {"error":{"message":...}}; fall back to the raw text.
+    const text = (await response.text()).trim();
+    let message = text;
+    try {
+      message = (JSON.parse(text) as { error?: { message?: string } }).error?.message ?? text;
+    } catch {
+      // not JSON
+    }
+    throw new Error(message || `Failed to refresh peer: ${response.status}`);
+  }
+  return await response.json() as PeerStatus;
+}
+
+export async function getActivityOverview(window: ActivityWindow, models: string[]): Promise<ActivityOverview> {
+  return getActivityGraphData("overview", window, models);
+}
+
+export async function getActivityDiagnostics(window: ActivityWindow, models: string[]): Promise<ActivityDiagnostics> {
+  return getActivityGraphData("diagnostics", window, models);
+}
+
+async function getActivityGraphData<T>(view: "overview" | "diagnostics", window: ActivityWindow, models: string[]): Promise<T> {
+  const query = new URLSearchParams({ window, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  for (const model of models) query.append("model", model);
+  const response = await apiFetch(`/api/metrics/${view}?${query}`);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch activity ${view}: ${response.status}`);
   }
   return await response.json();
 }
 
 export async function unloadAllModels(): Promise<void> {
   try {
-    const response = await fetch(apiUrl(`/api/models/unload`), {
+    const response = await apiFetch(`/api/models/unload`, {
       method: "POST",
     });
     if (!response.ok) {
@@ -432,7 +467,7 @@ export async function resumeInference(): Promise<void> {
 async function setInferencePaused(paused: boolean): Promise<void> {
   const action = paused ? "pause" : "resume";
   const revision = ++pauseRevision;
-  const response = await fetch(apiUrl(`/api/models/${action}`), { method: "POST" });
+  const response = await apiFetch(`/api/models/${action}`, { method: "POST" });
   if (!response.ok) {
     throw new Error(`Failed to ${action} inference: ${response.status}`);
   }
@@ -444,7 +479,7 @@ async function setInferencePaused(paused: boolean): Promise<void> {
 
 export async function unloadSingleModel(model: string): Promise<void> {
   try {
-    const response = await fetch(apiUrl(`/api/models/unload/${model}`), {
+    const response = await apiFetch(`/api/models/unload/${model}`, {
       method: "POST",
     });
     if (!response.ok) {
@@ -458,7 +493,7 @@ export async function unloadSingleModel(model: string): Promise<void> {
 
 export async function cancelInflightRequest(id: string): Promise<void> {
   try {
-    const response = await fetch(apiUrl(`/api/inflight/${encodeURIComponent(id)}/cancel`), {
+    const response = await apiFetch(`/api/inflight/${encodeURIComponent(id)}/cancel`, {
       method: "POST",
     });
     if (!response.ok) {
@@ -472,7 +507,7 @@ export async function cancelInflightRequest(id: string): Promise<void> {
 
 export async function loadModel(model: string, signal?: AbortSignal): Promise<void> {
   try {
-    const response = await fetch(apiUrl(`/upstream/${model}/?_=${Date.now()}`), {
+    const response = await apiFetch(`/upstream/${model}/?_=${Date.now()}`, {
       method: "GET",
       signal,
     });
@@ -490,7 +525,7 @@ export async function loadModel(model: string, signal?: AbortSignal): Promise<vo
 
 export async function getCapture(captureId: string): Promise<ReqRespCapture | null> {
   try {
-    const response = await fetch(apiUrl(`/api/captures/${encodeURIComponent(captureId)}`));
+    const response = await apiFetch(`/api/captures/${encodeURIComponent(captureId)}`);
     if (response.status === 404) {
       return null;
     }
@@ -504,9 +539,18 @@ export async function getCapture(captureId: string): Promise<ReqRespCapture | nu
   }
 }
 
+export async function deleteCapture(captureId: string): Promise<void> {
+  const response = await apiFetch(`/api/captures/${encodeURIComponent(captureId)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to delete capture: ${response.status}`);
+  }
+}
+
 export async function checkPerformanceEnabled(): Promise<void> {
   try {
-    const response = await fetch(apiUrl("/api/performance"));
+    const response = await apiFetch("/api/performance");
     if (!response.ok) {
       performanceEnabled.set(false);
       return;
@@ -518,11 +562,13 @@ export async function checkPerformanceEnabled(): Promise<void> {
   }
 }
 
-export async function fetchPerformance(after?: string): Promise<PerformanceResponse | null> {
+/** Fetches performance history; after (unix ms) returns only newer readings. */
+export async function fetchPerformance(after?: number): Promise<PerformanceResponse | null> {
   try {
-    const url = after ? `/api/performance?after=${encodeURIComponent(after)}` : "/api/performance";
-    const response = await fetch(apiUrl(url));
-    if (!response.ok) {
+    const url = after ? `/api/performance?after=${after}` : "/api/performance";
+    const response = await apiFetch(url);
+    // 503 with {"enabled": false} means performance monitoring is off
+    if (!response.ok && response.status !== 503) {
       throw new Error(`HTTP error! status: ${response.status}`);
     }
     return await response.json();
@@ -533,7 +579,7 @@ export async function fetchPerformance(after?: string): Promise<PerformanceRespo
 }
 
 export async function getHardware(): Promise<HardwareSnapshot> {
-  const response = await fetch(apiUrl("/api/hardware"));
+  const response = await apiFetch("/api/hardware");
   if (!response.ok) {
     throw new Error(`Failed to fetch hardware: ${response.status}`);
   }

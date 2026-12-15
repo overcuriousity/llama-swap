@@ -70,6 +70,7 @@ func TestUsage_ExtractorFor(t *testing.T) {
 		want     usageExtractor
 	}{
 		{hint.LlamaServer, llamaServerExtractor{}},
+		{hint.Gufo, gufoExtractor{}},
 		{hint.VLLM, vllmExtractor{}},
 		{hint.TabbyAPI, tabbyAPIExtractor{}},
 		{hint.OMLX, omlxExtractor{}},
@@ -82,6 +83,7 @@ func TestUsage_ExtractorFor(t *testing.T) {
 		{hint.OpenAICompatible, autoExtractor{}},
 		{hint.Halogen, halogenExtractor{}},
 		{hint.Hipfire, hipfireExtractor{}},
+		{hint.FastFlowLM, fastFlowLMExtractor{}},
 		{hint.LlamaSwap, autoExtractor{}},
 		{hint.Unknown, autoExtractor{}},
 	}
@@ -136,4 +138,74 @@ func TestUsage_SSESkipsNonDataLines(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, u.Tokens.InputTokens)
 	assert.Equal(t, 4, u.Tokens.OutputTokens)
+}
+
+func TestUsage_ContentTypes(t *testing.T) {
+	for _, contentType := range []string{"audio/mpeg", "audio/wav", "application/octet-stream", "text/plain", "text/html", "audio/pcm; rate=24000"} {
+		t.Run(contentType, func(t *testing.T) {
+			u, err := Extract(hint.Unknown, "/v1/audio/speech", contentType, []byte{0xff, 0x00, 0x12}, time.Now())
+			require.NoError(t, err)
+			assert.False(t, u.Found)
+		})
+	}
+	for _, contentType := range []string{"", "application/json", "application/json; charset=utf-8", "application/vnd.api+json"} {
+		t.Run(contentType, func(t *testing.T) {
+			u, err := Extract(hint.Unknown, "/v1/audio/speech", contentType, []byte(`{"usage":{"input_tokens":5,"output_tokens":2}}`), time.Now())
+			require.NoError(t, err)
+			assert.True(t, u.Found)
+			assert.Equal(t, 5, u.Tokens.InputTokens)
+			assert.Equal(t, 2, u.Tokens.OutputTokens)
+			_, err = Extract(hint.Unknown, "/v1/audio/speech", contentType, []byte("invalid"), time.Now())
+			assert.ErrorContains(t, err, "invalid JSON")
+		})
+	}
+}
+
+func TestUsage_RealtimeJSON(t *testing.T) {
+	u := parseUsageJSON(t, hint.Unknown, "/v1/realtime", `{"type":"response.done","response":{"usage":{"input_tokens":20,"output_tokens":8,"input_token_details":{"cached_tokens":10}}}}`)
+	assert.True(t, u.Found)
+	assert.Equal(t, 20, u.Tokens.InputTokens)
+	assert.Equal(t, 8, u.Tokens.OutputTokens)
+	assert.Equal(t, 10, u.Tokens.CachedTokens)
+}
+
+// TestUsage_UnknownTimingDefaults pins the shared initialization invariant:
+// a response without mapped timing fields must leave every timing metric
+// unknown (-1) for every extractor, never a zero that looks measured. The
+// auto-parity test cannot catch a shared-init regression because both sides
+// would go wrong together.
+func TestUsage_UnknownTimingDefaults(t *testing.T) {
+	for _, upstream := range []hint.Upstream{
+		hint.LlamaServer,
+		hint.Gufo,
+		hint.Halogen,
+		hint.Kyojin,
+		hint.Radiance,
+		hint.VLLM,
+		hint.TensorFold,
+		hint.TabbyAPI,
+		hint.OMLX,
+		hint.Hipfire,
+		hint.FastFlowLM,
+		hint.OpenAI,
+		hint.Anthropic,
+		hint.OpenRouter,
+		hint.OpenAICompatible,
+		hint.LlamaSwap,
+		hint.Unknown,
+	} {
+		t.Run(string(upstream), func(t *testing.T) {
+			u := parseUsageJSON(t, upstream, "/v1/chat/completions",
+				`{"usage":{"prompt_tokens":12,"completion_tokens":8}}`)
+
+			assert.True(t, u.Found)
+			assert.Equal(t, 12, u.Tokens.InputTokens)
+			assert.Equal(t, 8, u.Tokens.OutputTokens)
+
+			assert.Equal(t, -1, u.Tokens.PromptMs)
+			assert.Equal(t, -1, u.Tokens.DecodeMs)
+			assert.Equal(t, -1, u.Tokens.QueueMs)
+			assert.Equal(t, -1, u.Tokens.CacheRestoreMs)
+		})
+	}
 }

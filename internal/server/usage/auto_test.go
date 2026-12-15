@@ -8,8 +8,7 @@ import (
 )
 
 // The auto extractor reads every server's fields. These tests cover the
-// order it applies them in when more than one appears: oMLX rates, then
-// TabbyAPI rates, then llama-server timings, then vLLM metrics.
+// order it applies them in when more than one appears.
 
 func TestUsage_Auto_ReadsEachServer(t *testing.T) {
 	// Every server's fixture gives the same result through auto as through
@@ -22,6 +21,7 @@ func TestUsage_Auto_ReadsEachServer(t *testing.T) {
 		{hint.OpenAI, "/v1/chat/completions", "openai/chat_completion.json"},
 		{hint.OpenAI, "/v1/responses", "openai/responses_stream.sse"},
 		{hint.Anthropic, "/v1/messages", "anthropic/message_stream.sse"},
+		{hint.FastFlowLM, "/v1/chat/completions", "fastflowlm/chat_completion.json"},
 		{hint.LlamaServer, "/v1/chat/completions", "llama-server/chat_completion.json"},
 		{hint.LlamaServer, "/infill", "llama-server/infill.json"},
 		{hint.VLLM, "/v1/chat/completions", "vllm/chat_completion.json"},
@@ -47,6 +47,8 @@ func TestUsage_Auto_ReadsEachServer(t *testing.T) {
 		{hint.OMLX, "/v1/chat/completions", "omlx/chat_completion_stream.sse"},
 		{hint.VLLM, "/v1/chat/completions", "vllm/chat_completion_stream.sse"},
 		{hint.VLLM, "/v1/chat/completions", "vllm/chat_completion_reasoning_stream.sse"},
+		{hint.Gufo, "/v1/chat/completions", "gufo/chat_completion_draft_stream.sse"},
+		{hint.Gufo, "/v1/chat/completions", "gufo/chat_completion_draft.json"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {
@@ -59,6 +61,7 @@ func TestUsage_Auto_ReadsEachServer(t *testing.T) {
 }
 
 func TestUsage_Auto_Precedence(t *testing.T) {
+	const flm = `,"prefill_speed_tps":20,"decoding_speed_tps":15`
 	const omlx = `,"prompt_tokens_per_second":63.74,"generation_tokens_per_second":66.38`
 	const tensorfold = `,"tensorfold":{"prefill_s":0.4,"decode_s":2,"cached":16}`
 	const timings = `,"timings":{"prompt_n":40,"predicted_n":8,"cache_n":16,"prompt_per_second":100,"predicted_per_second":40}`
@@ -82,6 +85,14 @@ func TestUsage_Auto_Precedence(t *testing.T) {
 		{"timings over usage rates", omlx, timings, 100, 40},
 		{"Hipfire timings over usage rates", omlx, `,"timings":{"prefill_tok_s":200,"decode_tok_s":50}`, 200, 50},
 		{"Hipfire null preserves usage rates", omlx, `,"timings":{"prefill_tok_s":null,"decode_tok_s":null}`, 63.74, 66.38},
+		{"FastFlowLM zero is reported", `,"prefill_speed_tps":0,"decoding_speed_tps":0`, "", 0, 0},
+		{"FastFlowLM null and negative rates are unknown", `,"prefill_speed_tps":null,"decoding_speed_tps":-10`, "", -1, -1},
+		{"FastFlowLM missing and string rates are unknown", `,"decoding_speed_tps":"15"`, "", -1, -1},
+		{"FastFlowLM keeps the reported rate", `,"decoding_speed_tps":15`, "", -1, 15},
+		{"oMLX takes precedence over FastFlowLM", flm + omlx, "", 63.74, 66.38},
+		{"timings take precedence over FastFlowLM", flm, timings, 100, 40},
+		{"Hipfire timings take precedence over FastFlowLM", flm, `,"timings":{"prefill_tok_s":200,"decode_tok_s":50}`, 200, 50},
+		{"FastFlowLM fills the rate missing from Hipfire", flm, `,"timings":{"prefill_tok_s":200}`, 200, 15},
 		{"vLLM metrics over usage rates", omlx, metrics, 200, 100},
 		{"vLLM metrics over timings", omlx, timings + metrics, 200, 100},
 	}
@@ -100,12 +111,42 @@ func TestUsage_Auto_Precedence(t *testing.T) {
 	}
 }
 
+func TestUsage_Auto_TensorFoldSpeculative(t *testing.T) {
+	// A peer proxying TensorFold passes the speculative object through; auto
+	// must map its counters like the dedicated extractor does.
+	u := parseUsageJSON(t, hint.Unknown, "/v1/chat/completions",
+		`{"usage":{"prompt_tokens":56,"completion_tokens":8},"tensorfold":{"prefill_s":0.5},"speculative":{"drafted":10,"accepted":4}}`)
+	assert.Equal(t, 10, u.Tokens.DraftTokens)
+	assert.Equal(t, 4, u.Tokens.DraftAccTokens)
+}
+
 func TestUsage_Auto_TimingsDraftTokensSurviveEmptyMetrics(t *testing.T) {
 	// An empty speculative_decoding object must not clobber timings' counts.
 	u := parseUsageJSON(t, hint.Unknown, "/v1/chat/completions",
 		`{"timings":{"prompt_n":20,"predicted_n":50,"draft_n":30,"draft_n_accepted":12},"metrics":{"speculative_decoding":{}}}`)
 	assert.Equal(t, 30, u.Tokens.DraftTokens)
 	assert.Equal(t, 12, u.Tokens.DraftAccTokens)
+	assert.Equal(t, -1, u.Tokens.DraftRounds, "llama-server timings report no round count")
+}
+
+func TestUsage_Auto_GufoTimingsDraftRounds(t *testing.T) {
+	// A gufo stream behind an unknown hint still gets rounds: the auto
+	// parser reads draft_rounds beside draft_n / draft_n_accepted in the
+	// llama.cpp-style timings.
+	u := parseUsageJSON(t, hint.Unknown, "/v1/chat/completions",
+		`{"usage":{"prompt_tokens":65245,"completion_tokens":470,"prompt_tokens_details":{"cached_tokens":59193},`+
+			`"gufo":{"queue_ms":21.145}},`+
+			`"timings":{"prompt_n":6052,"predicted_n":470,"cache_n":59193,`+
+			`"draft_rounds":209,"draft_n":374,"draft_n_accepted":261,`+
+			`"prompt_ms":7169.801429,"predicted_ms":9806.722795,`+
+			`"cache_restore_ms":100.5}}`)
+	assert.Equal(t, 374, u.Tokens.DraftTokens)
+	assert.Equal(t, 261, u.Tokens.DraftAccTokens)
+	assert.Equal(t, 209, u.Tokens.DraftRounds)
+	assert.Equal(t, 7169, u.Tokens.PromptMs)
+	assert.Equal(t, 9806, u.Tokens.DecodeMs)
+	assert.Equal(t, 100, u.Tokens.CacheRestoreMs)
+	assert.Equal(t, 21, u.Tokens.QueueMs, "from the usage gufo object")
 }
 
 func TestUsage_Auto_OpenAICompatibleKeepsServerRates(t *testing.T) {

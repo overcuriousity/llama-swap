@@ -10,6 +10,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
+	"github.com/mostlygeek/llama-swap/internal/tailcat"
 )
 
 // CreateAuthMiddleware returns middleware that runs the auth hooks in order.
@@ -22,12 +23,22 @@ import (
 // After a hook allows a request with a Basic credential, the cross-site
 // check below still applies: the browser may have attached that credential
 // to a request another site started.
-func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middleware {
+//
+// Then every grant hook runs and adds the grants of what matched, before the
+// Identity is sealed. Grant hooks never let in a request the chain refused.
+//
+// sessions reads the UI's session cookie; nil means ui.session's defaults.
+func CreateAuthMiddleware(hooks []auth.Hook, grantHooks []auth.GrantHook, sessions *uiSessions, logger *logmon.Monitor) chain.Middleware {
+	if sessions == nil {
+		sessions = newUISessions(config.UISessionConfig{})
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r, credentials := uiSessionAuthRequests(r)
+			r, credentials := sessions.authRequests(r)
+			tailcatNode, _ := tailcat.NodeKeyFromContext(r.Context())
 			for _, h := range hooks {
 				id := &auth.Identity{}
+				id.SetTailcatNode(tailcatNode)
 				d, err := h.Auth(credentials, id)
 				if err != nil {
 					logger.Errorf("auth.%s failed on %s %s: %v", h.Name(), r.Method, r.URL.Path, err)
@@ -38,12 +49,26 @@ func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middl
 					logger.Debugf("auth.%s: %s %s %s", h.Name(), d, r.Method, r.URL.Path)
 					continue
 				}
-				logger.Debugf("auth.%s: allow %s %s (credential: %s, subject: %q, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Subject(), id.Grants())
+				logger.Debugf("auth.%s: allow %s %s (credential: %s, subject: %q, tailcat: %q, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Subject(), id.TailcatNode(), id.Grants())
 				if id.Credential() == auth.CredentialBasic && isCrossSiteBasicAuth(r) {
 					swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
 					return
 				}
-				next.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), id)))
+				for _, p := range grantHooks {
+					bag, err := p.Grants(r, id)
+					if err != nil {
+						logger.Errorf("%s failed on %s %s: %v", p.Name(), r.Method, r.URL.Path, err)
+						swaputil.SendResponse(w, r, http.StatusInternalServerError, "internal error: grant check failed")
+						return
+					}
+					if bag != nil {
+						logger.Debugf("%s: match %s %s (adds: %s)", p.Name(), r.Method, r.URL.Path, bag)
+						id.Grants().Merge(bag)
+					}
+				}
+				r = r.WithContext(auth.NewContext(r.Context(), id))
+				auth.StripUngrantedHeaderFlags(r)
+				next.ServeHTTP(w, r)
 				return
 			}
 

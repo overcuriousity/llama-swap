@@ -167,6 +167,10 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 			return Config{}, fmt.Errorf("model %s: invalid TTL value %d", modelId, modelConfig.UnloadAfter)
 		}
 
+		if modelConfig.Async.Wait < 0 {
+			return Config{}, fmt.Errorf("model %s: invalid async.wait value %d", modelId, modelConfig.Async.Wait)
+		}
+
 		// set model unloadTimeout to the global value when left at the default
 		if modelConfig.UnloadTimeout < 0 {
 			return Config{}, fmt.Errorf("model %s: invalid unloadTimeout value %d", modelId, modelConfig.UnloadTimeout)
@@ -201,6 +205,10 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 			}
 			config.aliases[key] = modelId
 			modelConfig.Aliases = append(modelConfig.Aliases, key)
+		}
+
+		if args, err := modelConfig.SanitizedCommand(); err != nil || args[0] == "" {
+			return Config{}, fmt.Errorf("model %s: cmd must not be empty", modelId)
 		}
 
 		if _, err := url.Parse(modelConfig.Proxy); err != nil {
@@ -253,6 +261,11 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	}
 
 	if config.Matrix != nil {
+		declarations := macroConfig.Matrix
+		if !hasTopLevel {
+			declarations = macroConfig.Routing.Router.Settings.Matrix
+		}
+		config.Matrix.Sets.restoreOrder(declarations)
 		if err := ValidateMatrix(config.Matrix, config.Models); err != nil {
 			return Config{}, fmt.Errorf("matrix: %w", err)
 		}

@@ -27,6 +27,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/mcptools/sourcecode"
 	"github.com/mostlygeek/llama-swap/internal/perf"
 	"github.com/mostlygeek/llama-swap/internal/router"
+	"github.com/mostlygeek/llama-swap/internal/server/async"
 	"github.com/mostlygeek/llama-swap/internal/store"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 	"github.com/mostlygeek/llama-swap/internal/tailcat"
@@ -92,6 +93,9 @@ type Server struct {
 
 	local router.LocalRouter
 	peer  router.PeerRouter
+
+	// tasks are the background tasks keeping their models loaded.
+	tasks *async.Tracker
 
 	mux     *http.ServeMux
 	handler http.Handler
@@ -200,6 +204,7 @@ var modelPostFormRoutes = []string{
 var modelGetRoutes = []string{
 	"/v1/audio/voices",
 	"/sdapi/v1/loras",
+	"/sdcpp/v1/capabilities",
 	"/props",
 
 	// websocket upgrade, OpenAI Realtime API style (?model=..., or the
@@ -210,7 +215,8 @@ var modelGetRoutes = []string{
 // meteredRoutes maps every endpoint the metrics middleware records to the
 // kind of inference it performs. A path is metered if and only if it is
 // listed here, so the table is both the gate and the task label. Listing-only
-// endpoints such as /v1/audio/voices, /props and /sdapi/v1/loras are left out.
+// endpoints such as /v1/audio/voices, /props, /sdapi/v1/loras and
+// /sdcpp/v1/capabilities are left out.
 var meteredRoutes = map[string]hint.Task{
 	"/v1/chat/completions": hint.TaskChat,
 	"/v1/responses":        hint.TaskChat,
@@ -335,6 +341,7 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 		locks:         locks,
 		local:         local,
 		peer:          peer,
+		tasks:         async.NewTracker(logs.ProxyLogs),
 		shutdownCtx:   shutdownCtx,
 		shutdownFn:    shutdownFn,
 	}
@@ -538,6 +545,21 @@ func (s *Server) routes() {
 		}
 		rt.handle("GET "+path, grant.Inference, h)
 	}
+	rt.handle("POST "+sdcppImagesPath, grant.Inference, modelChain.ThenFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handleGenerationCreate(sdcppJobs, w, r)
+	}))
+	for _, api := range generationAPIs {
+		job := func(w http.ResponseWriter, r *http.Request) { s.handleGenerationJob(api, w, r) }
+		rt.handle("POST "+api.createPath, grant.Inference, modelChain.ThenFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.handleGenerationCreate(api, w, r)
+		}))
+		rt.handleFunc("GET "+api.jobsPath+"/{id}", grant.Inference, job)
+		rt.handleFunc(api.cancelMethod+" "+api.jobsPath+"/{id}"+api.cancelSuffix, grant.Inference, job)
+		if !api.inlineResult {
+			rt.handleFunc("GET "+api.jobsPath+"/{id}/content", grant.Inference, job)
+		}
+	}
+
 	rt.handleFunc("GET /v1/models", grant.Inference, s.handleListModels)
 	rt.handleFunc("GET /models", grant.Inference, s.handleListModels)
 
@@ -660,7 +682,8 @@ func (s *Server) ServeTailcatHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if inference && r.Method != http.MethodOptions {
+	// Requests about a generation job do not name a model; see handleGenerationJob.
+	if (inference || isGenerationCreate(r)) && r.Method != http.MethodOptions {
 		// Normalize first so the model lookup sees the same body format the
 		// model chain will. A body over the size cap gets a 413 so the client
 		// knows to send less; other body errors look like an unknown model.
@@ -769,6 +792,10 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 	s.shutdownFn()
 	if s.capcompatCancel != nil {
 		s.capcompatCancel()
+	}
+
+	if s.tasks != nil {
+		s.tasks.Close()
 	}
 
 	var wg sync.WaitGroup

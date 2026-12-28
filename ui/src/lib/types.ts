@@ -150,6 +150,15 @@ export interface LogData {
   data: string;
 }
 
+/** Work that continues after its request was answered, e.g. /v1/videos. */
+export interface InflightJob {
+  id: string;
+  /** "completed" jobs keep their model until the result is downloaded. */
+  state: "queued" | "running" | "completed" | (string & {});
+  /** Percentage, absent when the server does not report one. */
+  progress?: number;
+}
+
 export interface InflightRequestEntry {
   id: string;
   timestamp: string;
@@ -163,6 +172,8 @@ export interface InflightRequestEntry {
   elapsed_ms: number;
   client_received_at_ms?: number;
   metadata?: Record<string, string>;
+  /** Set when the entry is a background job rather than an open request. */
+  job?: InflightJob;
 }
 
 export interface InFlightStats {
@@ -525,8 +536,30 @@ export interface ImageGenerationResponse {
   }>;
 }
 
+export interface VideoGenerationRequest {
+  model: string;
+  prompt: string;
+  size?: string;
+  /** A number of seconds, as a string. */
+  seconds?: string;
+}
+
+export type VideoApiMode = "openai" | "sdcpp";
+
+/** An OpenAI video or SD.cpp image or video job. */
+export interface GenerationJob {
+  id: string;
+  status: "queued" | "in_progress" | "completed" | "failed" | (string & {});
+  progress?: number;
+  /** What the server is doing, when it says so. */
+  stage?: string;
+  /** The URL of a preview while the job is running. */
+  preview?: string;
+  error?: { code?: string; message?: string } | null;
+}
+
 // SDAPI types (stable-diffusion.cpp)
-export type ImageApiMode = "openai" | "sdapi";
+export type ImageApiMode = "openai" | "sdapi" | "sdcpp";
 
 export interface SdApiLora {
   name: string;
